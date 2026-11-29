@@ -98,6 +98,16 @@ const FDT_END: u32 = 0x9;
 /// The FDT magic number, stored big-endian in the first header word.
 const FDT_MAGIC: u32 = 0xd00d_feed;
 
+/// Maximum accepted DTB size (2 MiB — matches the read-only DTB window
+/// mapped below the kernel load address in `mmu.rs`). Prevents a crafted
+/// header with a multi-gigabyte `totalsize` from causing out-of-window reads.
+pub const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
+
+/// Maximum recursive traversal depth in `find_by_compatible_in` / `dump_node`
+/// so a malicious DTB with hundreds of nested `FDT_BEGIN_NODE` tokens cannot
+/// overflow the 64 KiB boot stack into the guard page.
+const MAX_FDT_DEPTH: usize = 32;
+
 // -----------------------------------------------------------------------
 // Header
 // -----------------------------------------------------------------------
@@ -323,6 +333,9 @@ impl Fdtr {
         // the blob's own `totalsize` as the bounds ceiling. But we need
         // `totalsize` first, so read it with the header-size bound.
         let totalsize = unsafe { read_be_u32(base, 4, Header::SIZE)? } as usize;
+        if totalsize < Header::SIZE || totalsize > MAX_DTB_SIZE {
+            return None;
+        }
 
         // Read the full header, now with the real bounds.
         let header = Header {
@@ -338,10 +351,8 @@ impl Fdtr {
             size_dt_struct: unsafe { read_be_u32(base, 36, totalsize)? },
         };
 
-        // Sanity: structure and string blocks must be within the blob.
-        // Use checked_add to prevent overflow: a crafted FDT could set
-        // off_dt_struct and size_dt_struct so their sum wraps to a small
-        // value, bypassing the bounds check.
+        // Sanity: structure, strings, and reserve-map blocks must lie within
+        // [Header::SIZE, totalsize]. Use checked_add to prevent wraparound.
         let struct_end = (header.off_dt_struct as usize)
             .checked_add(header.size_dt_struct as usize)?;
         let strings_end = (header.off_dt_strings as usize)
@@ -349,8 +360,11 @@ impl Fdtr {
         if struct_end > totalsize || strings_end > totalsize {
             return None;
         }
-        // The structure block must start after the header.
-        if (header.off_dt_struct as usize) < Header::SIZE {
+        if (header.off_dt_struct as usize) < Header::SIZE
+            || (header.off_dt_strings as usize) < Header::SIZE
+            || (header.off_mem_rsvmap as usize) < Header::SIZE
+            || (header.off_mem_rsvmap as usize) > totalsize
+        {
             return None;
         }
 
@@ -742,20 +756,24 @@ impl Fdtr {
     /// Returns the first matching node in pre-order, or `None` if no node
     /// has a matching `compatible`.
     pub fn find_by_compatible(&self, substr: &str) -> Option<Node> {
-        self.find_by_compatible_in(&self.root()?, substr)
+        self.find_by_compatible_in(&self.root()?, substr, 0)
     }
 
     /// Recursive helper for [`find_by_compatible`](Self::find_by_compatible):
-    /// search the subtree rooted at `node`, returning the first descendant
-    /// (including `node` itself) whose `compatible` contains `substr`.
-    fn find_by_compatible_in(&self, node: &Node, substr: &str) -> Option<Node> {
+    /// search the subtree rooted at `node` up to `MAX_FDT_DEPTH`, returning
+    /// the first descendant (including `node` itself) whose `compatible`
+    /// contains `substr`.
+    fn find_by_compatible_in(&self, node: &Node, substr: &str, depth: usize) -> Option<Node> {
+        if depth > MAX_FDT_DEPTH {
+            return None;
+        }
         // Check this node first (pre-order).
         if self.compatible(node).contains(substr) {
             return Some(*node);
         }
         // Then recurse into children.
         for child in self.children(node) {
-            if let Some(found) = self.find_by_compatible_in(&child, substr) {
+            if let Some(found) = self.find_by_compatible_in(&child, substr, depth + 1) {
                 return Some(found);
             }
         }
@@ -786,20 +804,33 @@ impl Fdtr {
 
     /// Print a node and its subtree at the given indentation depth.
     fn dump_node(&self, node: &Node, depth: usize) {
+        if depth > MAX_FDT_DEPTH {
+            println!("{}... (max FDT depth reached)", indent_str(depth));
+            return;
+        }
         let indent = indent_str(depth);
         let name = self.full_name(node);
         let label = if name.is_empty() { "/" } else { name };
         println!("{indent}{label}");
 
         // Print this node's properties.
-        let name_off = node.offset + 4;
+        let Some(name_off) = node.offset.checked_add(4) else {
+            return;
+        };
         let node_name = self.struct_cstr(name_off).unwrap_or("");
-        let name_padded = (node_name.len() + 1 + 3) & !3;
-        let mut off = name_off + name_padded;
+        let Some(name_padded) = node_name.len().checked_add(4).map(|v| v & !3) else {
+            return;
+        };
+        let Some(mut off) = name_off.checked_add(name_padded) else {
+            return;
+        };
         let struct_end = self.struct_end();
 
         // Collect properties first, then find children.
-        while off + 4 <= struct_end {
+        while let Some(off_end) = off.checked_add(4) {
+            if off_end > struct_end {
+                break;
+            }
             let token = match self.struct_u32(off) {
                 Some(t) => t,
                 None => break,
@@ -807,16 +838,23 @@ impl Fdtr {
             if token != FDT_PROP {
                 break;
             }
-            off += 4;
+            off = off_end;
             let len = match self.struct_u32(off) {
                 Some(l) => l as usize,
                 None => break,
             };
-            let nameoff = match self.struct_u32(off + 4) {
+            let nameoff_off = match off.checked_add(4) {
+                Some(v) => v,
+                None => break,
+            };
+            let nameoff = match self.struct_u32(nameoff_off) {
                 Some(n) => n,
                 None => break,
             };
-            off += 8;
+            off = match off.checked_add(8) {
+                Some(v) => v,
+                None => break,
+            };
             let pname = self.string_at(nameoff).unwrap_or("?");
             let data = match self.struct_bytes(off, len) {
                 Some(d) => d,
@@ -826,7 +864,14 @@ impl Fdtr {
             let prop_indent = indent_str(depth + 1);
             print!("{prop_indent}{pname} = ");
             self.print_prop_value(data);
-            off += (len + 3) & !3;
+            let data_padded = match len.checked_add(3) {
+                Some(v) => v & !3,
+                None => break,
+            };
+            off = match off.checked_add(data_padded) {
+                Some(v) => v,
+                None => break,
+            };
         }
 
         // Recurse into children.
@@ -916,13 +961,14 @@ impl<'a> Iterator for ReserveIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let address = self.fdt.struct_u64(self.offset)?;
-        let size = self.fdt.struct_u64(self.offset + 8)?;
+        let size_off = self.offset.checked_add(8)?;
+        let size = self.fdt.struct_u64(size_off)?;
 
         if address == RESERVE_END_ADDR && size == RESERVE_END_SIZE {
             return None;
         }
 
-        self.offset += 16;
+        self.offset = self.offset.checked_add(16)?;
         Some(ReserveEntry { address, size })
     }
 }
@@ -982,32 +1028,35 @@ impl<'a> Iterator for NodeIter<'a> {
         let struct_end = self.fdt.struct_end();
 
         loop {
-            if self.offset == 0 || self.offset + 4 > struct_end {
+            let Some(off_end) = self.offset.checked_add(4) else {
+                self.offset = 0;
+                return None;
+            };
+            if self.offset == 0 || off_end > struct_end {
                 return None;
             }
 
+            let token_off = self.offset;
             let token = self.fdt.struct_u32(self.offset)?;
-            self.offset += 4;
+            self.offset = off_end;
 
             match token {
                 FDT_BEGIN_NODE => {
                     // Skip past the node name (null-terminated, 4-aligned).
                     let name = self.fdt.struct_cstr(self.offset)?;
-                    let name_padded = (name.len() + 1 + 3) & !3;
+                    let name_padded = name.len().checked_add(4)? & !3;
                     self.offset = self.offset.checked_add(name_padded)?;
 
                     if self.depth == 0 {
                         // Direct child — yield it and descend into its
                         // subtree so the next call skips over the
                         // child's contents.
-                        let node = Node {
-                            offset: self.offset - 4 - name_padded,
-                        };
+                        let node = Node { offset: token_off };
                         self.depth = 1;
                         return Some(node);
                     } else {
                         // Grandchild — track the deeper nesting.
-                        self.depth += 1;
+                        self.depth = self.depth.checked_add(1)?;
                     }
                 }
                 FDT_END_NODE => {
@@ -1024,8 +1073,9 @@ impl<'a> Iterator for NodeIter<'a> {
                 FDT_PROP => {
                     // Skip the property: len (u32) + nameoff (u32) + data.
                     let len = self.fdt.struct_u32(self.offset)? as usize;
-                    let data_padded = (len + 3) & !3;
-                    self.offset += 8 + data_padded; // header + data
+                    let data_padded = len.checked_add(3)? & !3;
+                    let advance = data_padded.checked_add(8)?;
+                    self.offset = self.offset.checked_add(advance)?; // header + data
                 }
                 FDT_NOP => {
                     // No-op, already advanced past the token.
