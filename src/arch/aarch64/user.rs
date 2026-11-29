@@ -41,7 +41,6 @@
 //! the `yield` syscall. This beat proves the boundary works.
 
 use crate::arch::aarch64::mmu;
-use crate::board::virt;
 
 use core::arch::asm;
 
@@ -1627,6 +1626,67 @@ unsafe fn wire_user_tables(
 }
 // ---------------------------------------------------------------------------
 
+/// Drop to EL0 and run an adversarial syscall-boundary & register-hygiene
+/// self-test program (`sectest`). Verifies live at EL0 that:
+/// 1. `SYS_WRITE(1, 0x0, 8)` (unmapped low VA) returns `-EFAULT` without crashing EL1.
+/// 2. `SYS_WRITE(1, 1<<48, 8)` (non-canonical VA hole) returns `-EFAULT`.
+/// 3. `SYS_RECV(USER_CODE_VA, 8)` (read-only UserRx page) returns `-EFAULT` (`AT S1E0W`).
+/// 4. `SYS_WRITE(1, sp - 4, 8)` (straddles mapped stack into unmapped page) returns `-EFAULT`.
+/// 5. Callee-saved kernel registers (`x29`, `x30`) are zeroed on EL0 entry.
+/// Exits with code 0 iff all 5 checks pass (code 99 otherwise).
+pub fn drop_to_el0_sectest() {
+    const USER_SECTEST_INSNS: [u32; 35] = [
+        // 1) SYS_WRITE(1, 0x0, 8) -> expect -14
+        0xD280_0028, // [0x00] mov  x8, #1
+        0xD280_0020, // [0x04] mov  x0, #1
+        0xD280_0001, // [0x08] mov  x1, #0
+        0xD280_0102, // [0x0c] mov  x2, #8
+        0xD400_0001, // [0x10] svc  #0
+        0xB100_381F, // [0x14] cmn  x0, #14
+        0x5400_0341, // [0x18] b.ne fail ([0x80])
+        // 2) SYS_WRITE(1, 0x0001_0000_0000_0000, 8) -> expect -14
+        0xD280_0028, // [0x1c] mov  x8, #1
+        0xD280_0020, // [0x20] mov  x0, #1
+        0xD2E0_0021, // [0x24] movz x1, #1, lsl #48
+        0xD280_0102, // [0x28] mov  x2, #8
+        0xD400_0001, // [0x2c] svc  #0
+        0xB100_381F, // [0x30] cmn  x0, #14
+        0x5400_0261, // [0x34] b.ne fail ([0x80])
+        // 3) SYS_RECV(USER_CODE_VA = 0x100000, 8) -> expect -14 (AT S1E0W rejects UserRx)
+        0xD280_00A8, // [0x38] mov  x8, #5
+        0xD2A0_0200, // [0x3c] movz x0, #0x10, lsl #16
+        0xD280_0101, // [0x40] mov  x1, #8
+        0xD400_0001, // [0x44] svc  #0
+        0xB100_381F, // [0x48] cmn  x0, #14
+        0x5400_01A1, // [0x4c] b.ne fail ([0x80])
+        // 4) SYS_WRITE(1, sp - 4, 8) (page-straddling) -> expect -14
+        0xD280_0028, // [0x50] mov  x8, #1
+        0xD280_0020, // [0x54] mov  x0, #1
+        0xD100_13E1, // [0x58] sub  x1, sp, #4
+        0xD280_0102, // [0x5c] mov  x2, #8
+        0xD400_0001, // [0x60] svc  #0
+        0xB100_381F, // [0x64] cmn  x0, #14
+        0x5400_00C1, // [0x68] b.ne fail ([0x80])
+        // 5) Check kernel x29/x30 were zeroed before eret
+        0xAA1E_03A9, // [0x6c] orr  x9, x29, x30
+        0xB500_0089, // [0x70] cbnz x9, fail ([0x80])
+        // PASS: exit(0)
+        0xD280_0128, // [0x74] mov  x8, #9
+        0xD280_0000, // [0x78] mov  x0, #0
+        0xD400_0001, // [0x7c] svc  #0
+        // FAIL [0x80]: exit(99)
+        0xD280_0128, // [0x80] mov  x8, #9
+        0xD280_0C60, // [0x84] mov  x0, #99
+        0xD400_0001, // [0x88] svc  #0
+    ];
+    let mut bytes = [0u8; 35 * 4];
+    for (i, insn) in USER_SECTEST_INSNS.iter().enumerate() {
+        let le = insn.to_le_bytes();
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&le);
+    }
+    drop_to_el0_with(build_user_space_with(&bytes));
+}
+
 /// Drop to EL0 and run the normal user program. When the program calls
 /// `exit` (syscall 2), the syscall handler returns to the monitor.
 pub fn drop_to_el0() {
@@ -1692,9 +1752,8 @@ fn drop_to_el0_with(root_pa: u64) {
             "msr  SPSR_EL1, {0}",
             "msr  ELR_EL1, {1}",
             "msr  SP_EL0, {2}",
-            // Zero the user's GP registers so no kernel state leaks
-            // into userspace and no leftover values confuse the first
-            // instructions. The eret reads SPSR/ELR/SP, not GP regs.
+            // Zero ALL general-purpose registers x0..x30 so zero kernel
+            // pointers, stack addresses, or return addresses leak into EL0.
             "mov  x0,  xzr",
             "mov  x1,  xzr",
             "mov  x2,  xzr",
@@ -1714,11 +1773,23 @@ fn drop_to_el0_with(root_pa: u64) {
             "mov  x16, xzr",
             "mov  x17, xzr",
             "mov  x18, xzr",
+            "mov  x19, xzr",
+            "mov  x20, xzr",
+            "mov  x21, xzr",
+            "mov  x22, xzr",
+            "mov  x23, xzr",
+            "mov  x24, xzr",
+            "mov  x25, xzr",
+            "mov  x26, xzr",
+            "mov  x27, xzr",
+            "mov  x28, xzr",
+            "mov  x29, xzr",
+            "mov  x30, xzr",
             "eret",
             in(reg) spsr_v,
             in(reg) entry_v,
             in(reg) sp_v,
-            options(nostack),
+            options(nostack, noreturn),
         );
     }
 }
@@ -2382,6 +2453,17 @@ pub fn drop_to_el0_wait() {
 extern "C" fn on_el0_return() -> ! {
     // Restore TTBR0 to the empty root (condemn the user space).
     mmu::condemn_low_half();
+    // Clear CURRENT_TID and any pending deferred kernel-stack switch so no
+    // stale task metadata lingers after returning to the monitor.
+    unsafe {
+        crate::sched::set_current_tid(0);
+        crate::sched::clear_pending_kstack_sp();
+    }
+    // Stand down the exception nesting guard set by exception_dispatch:
+    // on_el0_return diverges (-> !) instead of returning to exception_dispatch,
+    // so leaving OOPS=true here would cause EVERY subsequent exception or EL0
+    // invocation to falsely trip the nested-exception park!
+    crate::oops_exit();
     // Mask IRQ at the CPU. The timer may still be armed from a demo
     // that used it (sleep, preempt). Without masking, the timer IRQ
     // would fire while the monitor is running — harmless on its own
@@ -2401,9 +2483,8 @@ extern "C" fn on_el0_return() -> ! {
     println!("[kernel] returned from EL0 — user program exited cleanly.");
     println!("[kernel] monitor resumed.");
     print!("> ");
-    // Re-enter the monitor loop. We cannot return to kmain's loop
-    // (it never returns), so we run our own copy of the same loop.
-    let uart = virt::console();
+    // Re-enter the monitor loop using the board-selected console (Virt or Apple).
+    let uart = crate::console();
     let mut buf = [0u8; 64];
     let mut len = 0usize;
     loop {
@@ -2466,29 +2547,52 @@ pub fn return_to_monitor() -> ! {
 ///   erets. For write, eret goes back to EL0. For exit, eret goes
 ///   to the trampoline at EL1.
 
-/// Validate that a user-supplied buffer address range [buf_va, buf_va+len)
-/// falls within the user address space (the low half, below KERNEL_BASE).
-/// This prevents a malicious user program from passing a kernel-space
-/// virtual address that the kernel would dereference through TTBR1,
-/// reading or writing kernel memory.
+/// Validate that a user-supplied buffer `[buf_va, buf_va + len)` lies
+/// strictly inside the canonical 48-bit TTBR0 user range (`< USER_VA_LIMIT`)
+/// without overflow, AND that every 16 KiB page spanning the range passes
+/// the hardware EL0 translation + permission oracle (`AT S1E0R` or `AT S1E0W`).
 ///
-/// Returns true if the range is within the user's low-half VA space
-/// and does not overflow.
-fn is_valid_user_range(buf_va: usize, len: usize) -> bool {
-    // The user address space is the low half: VAs with bit 47 clear,
-    // i.e. below KERNEL_BASE. Any address >= KERNEL_BASE is kernel
-    // space (TTBR1) and must be rejected.
-    if buf_va >= mmu::KERNEL_BASE {
+/// This prevents an unprivileged EL0 program from crashing the EL1 kernel
+/// with a nested Data Abort on unmapped/non-canonical/read-only addresses,
+/// or reading/writing TTBR1 kernel space.
+fn is_valid_user_range_with(
+    buf_va: usize,
+    len: usize,
+    oracle: fn(u64) -> Result<u64, u64>,
+) -> bool {
+    if buf_va >= mmu::USER_VA_LIMIT {
         return false;
     }
-    // Check for overflow in buf_va + len.
     if len == 0 {
         return true;
     }
-    match buf_va.checked_add(len) {
-        Some(end) => end <= mmu::KERNEL_BASE,
-        None => false,
+    let end = match buf_va.checked_add(len) {
+        Some(e) if e <= mmu::USER_VA_LIMIT => e,
+        _ => return false,
+    };
+    let mut page = buf_va & !(mmu::GRANULE - 1);
+    let last_page = (end - 1) & !(mmu::GRANULE - 1);
+    loop {
+        if oracle(page as u64).is_err() {
+            return false;
+        }
+        if page == last_page {
+            break;
+        }
+        page += mmu::GRANULE;
     }
+    true
+}
+
+/// Verify `[buf_va, buf_va + len)` is canonical and EL0-readable (`AT S1E0R`).
+fn is_valid_user_read_range(buf_va: usize, len: usize) -> bool {
+    is_valid_user_range_with(buf_va, len, mmu::translate_el0_read)
+}
+
+/// Verify `[buf_va, buf_va + len)` is canonical and EL0-writable (`AT S1E0W`),
+/// rejecting unmapped pages as well as read-only `UserRx` code pages.
+fn is_valid_user_write_range(buf_va: usize, len: usize) -> bool {
+    is_valid_user_range_with(buf_va, len, mmu::translate_el0_write)
 }
 
 pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
@@ -2506,15 +2610,13 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
                 frame.x[0] = (-7i64) as u64; // -E2BIG
                 return;
             }
-            // Validate the user buffer is in the user address space,
-            // not kernel space — prevents kernel memory reads via a
-            // forged buf_va.
-            if !is_valid_user_range(buf_va, len) {
+            // Validate every page in [buf_va, buf_va+len) is canonical and EL0-readable.
+            if !is_valid_user_read_range(buf_va, len) {
                 frame.x[0] = (-14i64) as u64; // -EFAULT
                 return;
             }
             let mut bytes_written = 0u64;
-            let uart = virt::console();
+            let uart = crate::console();
             for i in 0..len {
                 // SAFETY: buf_va is a user VA mapped in the user tables.
                 // We are at EL1, so we can read through TTBR0. If the VA
@@ -2577,8 +2679,8 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
             }
             let len = len.min(crate::sched::MSG_MAX);
 
-            // Validate the user buffer is in user space.
-            if !is_valid_user_range(buf_va, len) {
+            // Validate the user buffer is canonical and EL0-readable.
+            if !is_valid_user_read_range(buf_va, len) {
                 frame.x[0] = (-14i64) as u64; // -EFAULT
                 return;
             }
@@ -2616,9 +2718,8 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
             }
             let buf_len = buf_len.min(crate::sched::MSG_MAX);
 
-            // Validate the user buffer is in user space (kernel writes
-            // to it — must not write to kernel memory).
-            if !is_valid_user_range(buf_va, buf_len) {
+            // Validate the user buffer is canonical and EL0-writable (AT S1E0W).
+            if !is_valid_user_write_range(buf_va, buf_len) {
                 frame.x[0] = (-14i64) as u64; // -EFAULT
                 return;
             }
@@ -2667,8 +2768,8 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
             }
             let buf_len = buf_len.min(crate::sched::MSG_MAX);
 
-            // Validate the user buffer is in user space.
-            if !is_valid_user_range(buf_va, buf_len) {
+            // Validate the user buffer is canonical and EL0-writable (AT S1E0W).
+            if !is_valid_user_write_range(buf_va, buf_len) {
                 frame.x[0] = (-14i64) as u64; // -EFAULT
                 return;
             }
@@ -2688,29 +2789,15 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
                     frame.x[1] = from as u64; // sender TID
                 }
                 Err(_eagain) => {
-                    // Mailbox empty — block. Rewind ELR by 4 so the
-                    // svc re-executes when we're woken, then call
-                    // block_and_switch. If there's no other task to
-                    // run (nobody to send to us), we have a deadlock:
-                    // fall back to returning -EAGAIN rather than hang
-                    // — the user program can yield and retry, or exit.
+                    // Mailbox empty — block on BlockReason::Recv.
                     frame.elr = frame.elr.wrapping_sub(4);
                     // SAFETY: exception context, single-core, DAIF set.
-                    let switched = unsafe { crate::sched::block_and_switch(frame) };
+                    let switched =
+                        unsafe { crate::sched::block_and_switch(frame, crate::sched::BlockReason::Recv) };
                     if !switched {
-                        // Nobody else to run — can't block. Restore
-                        // ELR (we're not actually retrying) and return
-                        // -EAGAIN. This is the single-task case: the
-                        // blocking recv degrades to non-blocking when
-                        // there's no other task to produce a message.
                         frame.elr = frame.elr.wrapping_add(4);
                         frame.x[0] = (-11i64) as u64; // -EAGAIN
                     }
-                    // If switched: we're now running the next task.
-                    // When this task is woken and rescheduled, it
-                    // re-enters the svc (ELR was rewound), comes back
-                    // here, and finds the message waiting. Don't touch
-                    // the frame — it holds the next task's context.
                 }
             }
         }
@@ -2739,8 +2826,8 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
             }
             let len = len.min(crate::sched::MSG_MAX);
 
-            // Validate the user buffer is in user space.
-            if !is_valid_user_range(buf_va, len) {
+            // Validate the user buffer is canonical and EL0-readable.
+            if !is_valid_user_read_range(buf_va, len) {
                 frame.x[0] = (-14i64) as u64; // -EFAULT
                 return;
             }
@@ -2770,45 +2857,24 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
                     frame.x[0] = 0; // success
                 }
                 Err(e) if e == 11 => {
-                    // EAGAIN (positive in ipc_send's convention):
-                    // mailbox full. Block the sender and
-                    // switch to the next task. Record which receiver
-                    // we're blocked on so wake_blocked_senders can
-                    // find us when it drains.
+                    // EAGAIN: mailbox full. Block on BlockReason::Send(dst_tid).
                     let cur = crate::sched::current_tid();
                     if cur == 0 {
-                        // Kernel can't block — return the error.
                         frame.x[0] = e as u64;
                         return;
-                    }
-                    // Record the blocked-send destination and mark
-                    // the task as Blocked-on-send. The recv handler
-                    // scans for this.
-                    // SAFETY: exception context, single-core.
-                    if let Some(t) = unsafe { crate::sched::task(cur) } {
-                        t.blocked_send_dst = dst_tid;
                     }
 
                     // Rewind ELR by 4 so the svc re-executes on wake.
                     frame.elr = frame.elr.wrapping_sub(4);
 
                     // SAFETY: exception context, single-core, DAIF set.
-                    let switched = unsafe { crate::sched::block_and_switch(frame) };
+                    let switched = unsafe {
+                        crate::sched::block_and_switch(frame, crate::sched::BlockReason::Send(dst_tid))
+                    };
                     if !switched {
-                        // Nobody else to run — can't block. Restore
-                        // ELR, clear the flag, return -EAGAIN.
                         frame.elr = frame.elr.wrapping_add(4);
-                        if let Some(t) = unsafe { crate::sched::task(cur) } {
-                            t.blocked_send_dst = 0;
-                        }
                         frame.x[0] = (-11i64) as u64; // -EAGAIN
                     }
-                    // If switched: we're running the next task now.
-                    // When this task is woken (the receiver drained its
-                    // mailbox), it re-enters the svc, re-reads the user
-                    // buffer (from its own address space, now valid
-                    // again), and retries the send — which succeeds
-                    // because the mailbox is now empty.
                 }
                 Err(e) => {
                     // -ESRCH: no such task. Return the error.
@@ -2857,42 +2923,19 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
                 return;
             }
 
-            // Set the wake deadline: current tick count + ticks.
-            // Use checked_add to prevent overflow: a huge `ticks` value
-            // could make the deadline wrap to a small number, causing the
-            // task to wake immediately instead of sleeping.
+            // Set the wake deadline: current tick count + ticks (overflow-safe).
             let now = crate::arch::aarch64::timer::ticks();
             let deadline = now.checked_add(ticks).unwrap_or(u64::MAX);
-            // SAFETY: exception context, single-core, DAIF set.
-            if let Some(t) = unsafe { crate::sched::task(cur) } {
-                t.wake_tick = deadline;
-            }
 
-            // Set the return value NOW, before blocking. When the
-            // task is woken and resumes, x0 is already 0 — the sleep
-            // succeeded. No ELR rewind needed.
+            // Set the return value NOW, before blocking.
             frame.x[0] = 0;
 
-            // Block and switch to the next Ready task. The frame
-            // (with x0=0 and ELR pointing past the svc) is saved
-            // into the TCB; when wake_sleepers wakes us, the
-            // scheduler restores this frame and erets to the
-            // instruction after the svc.
-            // SAFETY: exception context, single-core, DAIF set.
-            let switched = unsafe { crate::sched::block_and_switch(frame) };
-            if !switched {
-                // Nobody else to run — can't block. Clear the
-                // wake_tick and return immediately. This is the
-                // single-task case: sleep degrades to a no-op when
-                // there's no other task to run while we sleep.
-                // (The timer can't wake us if there's no scheduler
-                // running to dispatch the wake — and without another
-                // task to switch to, we'd just hang at Blocked.)
-                if let Some(t) = unsafe { crate::sched::task(cur) } {
-                    t.wake_tick = 0;
-                }
-                // x0 is already 0 from above.
-            }
+            // Block on BlockReason::Sleep(deadline) and switch to next Ready task.
+            // If nobody else is ready, block_and_switch leaves the task Running
+            // and we return x0=0 immediately.
+            let _switched = unsafe {
+                crate::sched::block_and_switch(frame, crate::sched::BlockReason::Sleep(deadline))
+            };
             // If switched: we're running the next task now. When
             // this task is woken (wake_sleepers), its saved frame
             // (with x0=0, ELR past the svc) is restored and eret
@@ -2961,7 +3004,6 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
             // second time through, `try_wait` finds the child Exited
             // and returns the code — same pattern as recvblk/sendblk.
             let child_tid = frame.x[0] as usize;
-            let cur = crate::sched::current_tid();
 
             // SAFETY: exception context, single-core, DAIF set.
             match unsafe { crate::sched::try_wait(child_tid) } {
@@ -2970,30 +3012,16 @@ pub fn handle_svc_from_el0(frame: &mut super::vectors::TrapFrame) {
                     frame.x[0] = code as u64;
                 }
                 Err(e) if e == 11 => {
-                    // EAGAIN (positive in try_wait's convention): child
-                    // hasn't exited yet. Block.
-                    // Record which child we're waiting for.
-                    // SAFETY: exception context, single-core.
-                    if let Some(t) = unsafe { crate::sched::task(cur) } {
-                        t.waiting_on = child_tid;
-                    }
-                    // Rewind ELR by 4 so the svc re-executes on wake.
+                    // EAGAIN: child hasn't exited yet. Block on BlockReason::Wait(child_tid).
                     frame.elr = frame.elr.wrapping_sub(4);
                     // SAFETY: exception context, single-core, DAIF set.
-                    let switched = unsafe { crate::sched::block_and_switch(frame) };
+                    let switched = unsafe {
+                        crate::sched::block_and_switch(frame, crate::sched::BlockReason::Wait(child_tid))
+                    };
                     if !switched {
-                        // Nobody else to run — can't block. Restore
-                        // ELR, clear the flag, return -EAGAIN.
                         frame.elr = frame.elr.wrapping_add(4);
-                        if let Some(t) = unsafe { crate::sched::task(cur) } {
-                            t.waiting_on = 0;
-                        }
                         frame.x[0] = (-11i64) as u64; // -EAGAIN
                     }
-                    // If switched: we're running the next task. When the
-                    // child exits, wake_waiters wakes us; we re-enter
-                    // the svc, try_wait finds the child Exited, and
-                    // returns the code.
                 }
                 Err(e) => {
                     // -ESRCH or other error: return it.
