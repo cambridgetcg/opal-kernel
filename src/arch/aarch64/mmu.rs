@@ -76,6 +76,16 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 ///    with padding.
 pub const KERNEL_BASE: usize = 0xFFFF_0000_0000_0000;
 
+/// Architectural ceiling of the 48-bit TTBR0 user virtual address space
+/// (`T0SZ = 16` → valid user VAs are `[0, 1 << 48)`). Any VA at or above
+/// this bound is either in the non-canonical hole or in TTBR1 kernel space.
+pub const USER_VA_LIMIT: usize = 1usize << 48;
+
+/// Architectural ceiling of 48-bit physical addresses (`IPS <= 0b101`, `DS = 0`).
+/// Physical addresses at or above this bound would overflow `phys_to_virt` or
+/// corrupt upper descriptor attribute bits `[63:48]`.
+pub const MAX_PA: usize = 1usize << 48;
+
 // Tie KERNEL_BASE to T1SZ=16 forever. With T1SZ=17 the TTBR1 region
 // shrinks to 0xFFFF_8000_...-up, KERNEL_BASE falls into the unmapped hole
 // between the halves, and every high access takes a level-0 translation
@@ -952,6 +962,8 @@ pub enum IoremapError {
     Misaligned,
     /// The virtual address is not in the kernel's TTBR1 high half.
     NotKernelVa,
+    /// The physical address exceeds the 48-bit architectural PA limit.
+    InvalidPa,
     /// A live, non-table descriptor blocks the path (for example, an L2
     /// block would have to be split into 16 KiB pages).
     BlockInPath,
@@ -1029,6 +1041,9 @@ pub fn ioremap_device(va: usize, pa: usize) -> Result<(), IoremapError> {
     if va & (GRANULE - 1) != 0 || pa & (GRANULE - 1) != 0 {
         return Err(IoremapError::Misaligned);
     }
+    if pa >= MAX_PA {
+        return Err(IoremapError::InvalidPa);
+    }
     if va >> 48 != 0xFFFF {
         return Err(IoremapError::NotKernelVa);
     }
@@ -1080,6 +1095,9 @@ pub fn ioremap_device(va: usize, pa: usize) -> Result<(), IoremapError> {
 pub fn ioremap_framebuffer(va: usize, pa: usize) -> Result<(), IoremapError> {
     if va & (GRANULE - 1) != 0 || pa & (GRANULE - 1) != 0 {
         return Err(IoremapError::Misaligned);
+    }
+    if pa >= MAX_PA {
+        return Err(IoremapError::InvalidPa);
     }
     if va >> 48 != 0xFFFF {
         return Err(IoremapError::NotKernelVa);
@@ -1135,6 +1153,59 @@ pub fn translate(va: u64) -> Result<u64, u64> {
         // PA[47:12] from PAR, the rest of the offset from the VA. (PAR
         // reports 4 KiB frames regardless of granule — bits [13:12] of a
         // 16K mapping simply arrive via the same field.)
+        Ok((par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF))
+    } else {
+        Err(par)
+    }
+}
+
+/// Ask the hardware whether EL0 is permitted to **read** `va` under the
+/// currently installed TTBR0 page tables (`AT S1E0R`). Returns `Ok(pa)`
+/// if and only if `va` is mapped and EL0-readable; never faults.
+pub fn translate_el0_read(va: u64) -> Result<u64, u64> {
+    if (va as usize) >= USER_VA_LIMIT {
+        return Err(1);
+    }
+    let par: u64;
+    // SAFETY: AT S1E0R is legal at EL1 for any VA and never faults.
+    unsafe {
+        core::arch::asm!(
+            "at s1e0r, {va}",
+            "isb",
+            "mrs {par}, PAR_EL1",
+            va = in(reg) va,
+            par = out(reg) par,
+            options(nostack, preserves_flags),
+        );
+    }
+    if par & 1 == 0 {
+        Ok((par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF))
+    } else {
+        Err(par)
+    }
+}
+
+/// Ask the hardware whether EL0 is permitted to **write** `va` under the
+/// currently installed TTBR0 page tables (`AT S1E0W`). Returns `Ok(pa)`
+/// if and only if `va` is mapped and EL0-writable (rejecting unmapped
+/// pages as well as read-only `UserRx` code pages); never faults.
+pub fn translate_el0_write(va: u64) -> Result<u64, u64> {
+    if (va as usize) >= USER_VA_LIMIT {
+        return Err(1);
+    }
+    let par: u64;
+    // SAFETY: AT S1E0W is legal at EL1 for any VA and never faults.
+    unsafe {
+        core::arch::asm!(
+            "at s1e0w, {va}",
+            "isb",
+            "mrs {par}, PAR_EL1",
+            va = in(reg) va,
+            par = out(reg) par,
+            options(nostack, preserves_flags),
+        );
+    }
+    if par & 1 == 0 {
         Ok((par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF))
     } else {
         Err(par)
