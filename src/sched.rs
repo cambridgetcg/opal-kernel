@@ -68,6 +68,47 @@ pub enum TaskState {
     Blocked,
 }
 
+/// The single, typed reason a task is currently [`TaskState::Blocked`].
+///
+/// Encoding the wake condition as a mutually exclusive enum makes
+/// cross-condition spurious wakeups (e.g. `ipc_send` waking a task blocked
+/// in `sleep` or `wait`) and stale multi-field double-enqueues impossible
+/// by construction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockReason {
+    /// Not blocked on any condition.
+    None,
+    /// Blocked in `SYS_RECVBLK` waiting for an incoming IPC message.
+    Recv,
+    /// Blocked in `SYS_SENDBLK` waiting for `dst_tid`'s mailbox to drain.
+    Send(usize),
+    /// Blocked in `SYS_SLEEP` until `timer::ticks() >= wake_tick`.
+    Sleep(u64),
+    /// Blocked in `SYS_WAIT` until `child_tid` transitions to `Exited`.
+    Wait(usize),
+}
+
+/// Read the hardware EL0 user stack pointer (`SP_EL0`).
+#[inline]
+fn read_sp_el0() -> u64 {
+    let sp: u64;
+    // SAFETY: reading SP_EL0 at EL1 is always legal and side-effect-free.
+    unsafe {
+        core::arch::asm!("mrs {v}, SP_EL0", v = out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    sp
+}
+
+/// Write the hardware EL0 user stack pointer (`SP_EL0`).
+#[inline]
+fn write_sp_el0(sp: u64) {
+    // SAFETY: writing SP_EL0 at EL1 while interrupts are masked only affects
+    // the EL0 stack pointer restored on `eret`.
+    unsafe {
+        core::arch::asm!("msr SP_EL0, {v}", v = in(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The Task control block
 // ---------------------------------------------------------------------------
@@ -117,6 +158,10 @@ pub struct Task {
     /// defers the SP swap to `__vectors_restore` via
     /// `PENDING_KSTACK_SP`.
     pub kstack_top: u64,
+    /// Saved EL0 user stack pointer (`SP_EL0`). Saved on every switch-out
+    /// and restored on every switch-in so one task's `SP_EL0` can never
+    /// leak into or corrupt another task's stack.
+    pub sp_el0: u64,
     /// Where this task is in its lifecycle.
     pub state: TaskState,
     /// A tiny, human-readable name for the task — set at creation,
@@ -139,29 +184,6 @@ pub struct Task {
     /// 0 = no sender (mailbox empty or never received). Returned to
     /// the receiver so it knows who said hello.
     pub mailbox_from: usize,
-    /// If this task is Blocked in a `sendblk` (blocking send), this is
-    /// the TID of the receiver it was trying to send to. 0 = not
-    /// blocked on a send. Set by the SYS_SENDBLK handler before
-    /// calling `block_and_switch`; cleared by `wake_blocked_senders`
-    /// when the receiver drains its mailbox and wakes us. The
-    /// receiver's `recv` scans the task table for Blocked tasks with
-    /// `blocked_send_dst` == its own TID and wakes them — the same
-    /// "the kernel is the intermediary" pattern as recvblk, just
-    /// mirrored: the sender sleeps on "mailbox full" instead of the
-    /// receiver sleeping on "mailbox empty."
-    pub blocked_send_dst: usize,
-    /// If this task is Blocked in a `sleep` syscall, this is the tick
-    /// count at which it should be woken. 0 = not sleeping. Set by
-    /// the SYS_SLEEP handler before calling `block_and_switch`;
-    /// cleared by `wake_sleepers` when the timer reaches this tick.
-    /// The timer IRQ handler scans the task table for Blocked tasks
-    /// with `wake_tick > 0 && wake_tick <= now` and wakes them — a
-    /// timer-driven wake, distinct from the IPC-driven wakes
-    /// (`recvblk` woken by `send`, `sendblk` woken by `recv`). This
-    /// is the same "sleep on a condition, wake when satisfied"
-    /// pattern, just with the timer as the satisfier instead of
-    /// another task.
-    pub wake_tick: u64,
     /// The exit code of this task, valid once it has called `exit(code)`
     /// or been killed on a fault. Read by `try_wait` when a parent task
     /// calls `wait(tid)` — the parent blocks until this task exits, then
@@ -169,14 +191,8 @@ pub struct Task {
     /// code (x0 at the `exit` svc). For a fault-killed task, it is -1
     /// (distinguishing "killed" from "exited with 0").
     pub exit_code: i64,
-    /// If this task is Blocked in a `wait` syscall, this is the TID of
-    /// the child it is waiting for. 0 = not waiting. Set by the
-    /// SYS_WAIT handler before calling `block_and_switch`; cleared by
-    /// `wake_waiters` when the child exits. The exit handler scans the
-    /// task table for Blocked tasks with `waiting_on == exiting_tid`
-    /// and wakes them — a child-driven wake, the fourth blocking
-    /// condition after recvblk, sendblk, and sleep.
-    pub waiting_on: usize,
+    /// Typed blocking condition when `state == TaskState::Blocked`.
+    pub block_reason: BlockReason,
 }
 
 impl Task {
@@ -187,15 +203,14 @@ impl Task {
             saved: TrapFrame::empty(),
             ttbr0_pa: 0,
             kstack_top: 0,
+            sp_el0: 0,
             state: TaskState::Exited,
             name: [0; 8],
             mailbox: [0; 32],
             mailbox_len: 0,
             mailbox_from: 0,
-            blocked_send_dst: 0,
-            wake_tick: 0,
             exit_code: 0,
-            waiting_on: 0,
+            block_reason: BlockReason::None,
         }
     }
 
@@ -409,7 +424,9 @@ pub unsafe fn spawn(
     t.saved.spsr = 0x000;
     t.ttbr0_pa = ttbr0_pa;
     t.kstack_top = kstack_top;
+    t.sp_el0 = sp;
     t.state = TaskState::Ready;
+    t.block_reason = BlockReason::None;
     t.set_name(name);
     unsafe { scheduler() }.enqueue(tid);
     Some(tid)
@@ -476,10 +493,12 @@ pub unsafe fn ipc_send(dst_tid: usize, data: &[u8]) -> Result<(), i64> {
     // question, and doing it inline avoids a second pointer deref
     // through the task table. `wake` is the public API for other
     // callers; here we have the pointer already.
-    if t.state == TaskState::Blocked {
-        // SAFETY: t is a raw-pointer deref of TASK_TABLE[dst_tid];
-        // SCHEDULER is a separate static. No aliasing conflict.
-        // Single-core, DAIF-set exception context.
+    // Only wake `dst_tid` if it is specifically blocked in `SYS_RECVBLK`.
+    // Waking a task blocked in `sleep`, `wait`, or `sendblk` on an
+    // incoming message would violate sleep/wait semantics and risk
+    // duplicate ready-queue insertion.
+    if t.state == TaskState::Blocked && t.block_reason == BlockReason::Recv {
+        t.block_reason = BlockReason::None;
         t.state = TaskState::Ready;
         unsafe { scheduler() }.enqueue(dst_tid);
     }
@@ -576,17 +595,13 @@ pub unsafe fn wake_blocked_senders(recv_tid: usize) {
     for tid in 1..MAX_TASKS {
         // SAFETY: tid is in bounds; single-core, no concurrent access.
         let t = unsafe { &raw mut TASK_TABLE[tid] };
-        // SAFETY: dereferencing in-bounds pointer; read of two usizes.
         if unsafe { (*t).state } == TaskState::Blocked
-            && unsafe { (*t).blocked_send_dst } == recv_tid
+            && unsafe { (*t).block_reason } == BlockReason::Send(recv_tid)
         {
-            // SAFETY: same invariant; clearing the flag and transitioning
-            // to Ready. The task will retry its sendblk syscall on resume.
             unsafe {
-                (*t).blocked_send_dst = 0;
+                (*t).block_reason = BlockReason::None;
                 (*t).state = TaskState::Ready;
             }
-            // SAFETY: SCHEDULER is a separate static; single-core.
             unsafe { scheduler() }.enqueue(tid);
         }
     }
@@ -648,6 +663,11 @@ unsafe fn set_pending_kstack_sp(next_kstack_top: u64) {
     unsafe { core::ptr::write_volatile(&raw mut PENDING_KSTACK_SP, next_kstack_top) }
 }
 
+/// Clear any pending deferred kernel-stack switch when returning to the monitor.
+pub unsafe fn clear_pending_kstack_sp() {
+    unsafe { set_pending_kstack_sp(0) }
+}
+
 // ---------------------------------------------------------------------------
 // M6 context switch — the heart of the scheduler
 // ---------------------------------------------------------------------------
@@ -691,13 +711,11 @@ pub unsafe fn save_and_switch(frame: &mut TrapFrame) -> bool {
     let cur = current_tid();
 
     // If there is a current task (not the kernel, TID 0), save its
-    // context and mark it Ready to run again later.
+    // context (including SP_EL0) and mark it Ready to run again later.
     if cur != 0 {
-        // SAFETY: cur is in bounds (set only by set_current_tid, which
-        // we call below with a value from alloc_task — also in bounds).
-        // Single-core, no concurrent access.
         if let Some(t) = unsafe { task(cur) } {
             t.saved = *frame;
+            t.sp_el0 = read_sp_el0();
             if t.state == TaskState::Running {
                 t.state = TaskState::Ready;
                 // Re-enqueue so it gets picked again later.
@@ -715,18 +733,16 @@ pub unsafe fn save_and_switch(frame: &mut TrapFrame) -> bool {
     };
 
     // Load the next task's saved context into the stack frame slot.
-    // SAFETY: next is from the scheduler's ready queue, which only
-    // holds valid TIDs of Ready tasks.
     let next_task = match unsafe { task(next) } {
         Some(t) => t,
         None => return false, // shouldn't happen, but honest
     };
 
-    // The frame copy: overwrite the on-stack frame with the next
-    // task's saved state. When __vectors_restore runs, it will load
-    // THESE registers and eret to the new task.
+    // Overwrite the on-stack frame and restore SP_EL0 for the next task.
     *frame = next_task.saved;
+    write_sp_el0(next_task.sp_el0);
     next_task.state = TaskState::Running;
+    next_task.block_reason = BlockReason::None;
 
     // Swap the address space: the new task's user pages.
     if next_task.ttbr0_pa != 0 {
@@ -735,8 +751,7 @@ pub unsafe fn save_and_switch(frame: &mut TrapFrame) -> bool {
 
     // Defer the kernel-stack switch: the assembly epilogue will set
     // SP_EL1 to the next task's kstack_top after all Rust frames are
-    // popped. This lets each task have its own kernel stack without
-    // corrupting the frames we're currently using.
+    // popped.
     unsafe { set_pending_kstack_sp(next_task.kstack_top) };
 
     // Remember who is running now.
@@ -745,69 +760,40 @@ pub unsafe fn save_and_switch(frame: &mut TrapFrame) -> bool {
     true
 }
 
-/// Block the current task and switch to the next Ready one. This is the
-/// M6 blocking-IPC primitive: a task that calls a blocking `recv` on an
-/// empty mailbox voluntarily removes itself from the ready queue until
-/// something wakes it (a `send` to its mailbox, which sets it back to
-/// Ready and enqueues it).
-///
-/// Unlike [`save_and_switch`], which re-enqueues the current task as
-/// Ready (cooperative yield — "I'll run again later"), this sets the
-/// current task to [`TaskState::Blocked`] and does *not* enqueue it. The
-/// task sits dormant until a specific event wakes it. The caller is
-/// responsible for setting up the wake condition *before* calling this
-/// (e.g. the recv handler has already noted that this task is blocked on
-/// its mailbox; the send handler will check `state == Blocked` and wake).
-///
-/// `frame` is the on-stack TrapFrame the exception stub built. The caller
-/// should adjust `frame.elr` (e.g. rewind it by 4 to re-execute the svc)
-/// *before* calling if the task should retry its syscall on wake — this
-/// is the standard "the handler hasn't produced a return value yet, so
-/// re-enter it" pattern. The frame is copied into the TCB's `saved`
-/// field; the next task's saved frame is copied onto the stack in its
-/// place, and `__vectors_restore` erets to the next task.
-///
-/// Returns `true` if a switch happened, `false` if there is no other
-/// Ready task (in which case the current task is left Blocked and the
-/// caller must handle the "nobody to switch to" case — typically by
-/// returning to the monitor, since a Blocked task with no other runners
-/// is a deadlock).
-///
-/// # Safety
-/// `frame` points to the on-stack TrapFrame. Single-core, interrupts
-/// masked (exception handler, DAIF set). See [`save_and_switch`].
-pub unsafe fn block_and_switch(frame: &mut TrapFrame) -> bool {
+/// Block the current task with a typed [`BlockReason`] and switch to the
+/// next Ready task. Returns `false` (and restores `Running` + `BlockReason::None`)
+/// if no other task is ready so the running task never remains marked `Blocked`.
+pub unsafe fn block_and_switch(frame: &mut TrapFrame, reason: BlockReason) -> bool {
     let cur = current_tid();
     if cur == 0 {
         // The kernel itself can't block — there's no TCB for TID 0.
         return false;
     }
 
-    // Save the current task's context (with the caller's ELR adjustment)
-    // and mark it Blocked — not Ready, not enqueued. It sleeps until a
-    // specific wake (e.g. ipc_send to its mailbox).
-    // SAFETY: cur is in bounds; single-core, no concurrent access.
-    if let Some(t) = unsafe { task(cur) } {
-        t.saved = *frame;
-        t.state = TaskState::Blocked;
-    }
-
-    // Pick the next task. If nobody is ready, we have a potential
-    // deadlock — return false so the caller can fall back (e.g. return
-    // to the monitor rather than hang).
+    // Pick the next task first: if nobody else is ready, do NOT leave the
+    // currently executing task stuck in TaskState::Blocked.
     let next = match unsafe { scheduler() }.dequeue() {
         Some(tid) => tid,
         None => return false,
     };
 
-    // Load the next task's saved context into the stack frame slot.
-    // SAFETY: next is from the scheduler's ready queue — a valid TID.
     let next_task = match unsafe { task(next) } {
         Some(t) => t,
         None => return false,
     };
+
+    // Save the current task's context (including SP_EL0) and mark it Blocked.
+    if let Some(t) = unsafe { task(cur) } {
+        t.saved = *frame;
+        t.sp_el0 = read_sp_el0();
+        t.state = TaskState::Blocked;
+        t.block_reason = reason;
+    }
+
     *frame = next_task.saved;
+    write_sp_el0(next_task.sp_el0);
     next_task.state = TaskState::Running;
+    next_task.block_reason = BlockReason::None;
 
     if next_task.ttbr0_pa != 0 {
         crate::arch::aarch64::mmu::set_user_ttbr0(next_task.ttbr0_pa);
@@ -849,18 +835,18 @@ pub unsafe fn kill_current_task(frame: &mut TrapFrame) -> bool {
         return false;
     }
 
-    // Mark the faulting task as Exited and clear any blocked-send
-    // state. The slot is now free for reuse.
-    // SAFETY: cur is in bounds; single-core, no concurrent access.
+    // Mark the faulting task as Exited and clear its blocking/mailbox state.
     if let Some(t) = unsafe { task(cur) } {
         t.state = TaskState::Exited;
-        t.blocked_send_dst = 0;
-        t.wake_tick = 0;
-        t.waiting_on = 0;
+        t.block_reason = BlockReason::None;
         t.exit_code = -1; // fault-killed: distinguish from exit(0)
         t.mailbox_len = 0;
         t.mailbox_from = 0;
     }
+
+    // Wake any parent blocked in `SYS_WAIT(cur)` so it receives exit_code = -1
+    // instead of deadlocking forever.
+    unsafe { wake_waiters(cur) };
 
     // Try to switch to the next Ready task.
     let next = match unsafe { scheduler() }.dequeue() {
@@ -868,14 +854,15 @@ pub unsafe fn kill_current_task(frame: &mut TrapFrame) -> bool {
         None => return false, // no more tasks — caller returns to monitor
     };
 
-    // Load the next task's context and switch.
-    // SAFETY: next is from the ready queue — a valid TID.
+    // Load the next task's context (including SP_EL0) and switch.
     let next_task = match unsafe { task(next) } {
         Some(t) => t,
         None => return false,
     };
     *frame = next_task.saved;
+    write_sp_el0(next_task.sp_el0);
     next_task.state = TaskState::Running;
+    next_task.block_reason = BlockReason::None;
 
     if next_task.ttbr0_pa != 0 {
         crate::arch::aarch64::mmu::set_user_ttbr0(next_task.ttbr0_pa);
@@ -1034,31 +1021,18 @@ pub unsafe fn wake_sleepers() {
     for tid in 1..MAX_TASKS {
         // SAFETY: tid is in bounds; single-core, no concurrent access.
         let t = unsafe { &raw mut TASK_TABLE[tid] };
-        // Read wake_tick first — it's the cheapest filter and avoids
-        // touching the state field for the common case (not sleeping).
-        let wt = unsafe { (*t).wake_tick };
-        if wt == 0 {
-            continue;
-        }
-        if wt > now {
-            continue;
-        }
-        // The wake tick has elapsed. Only wake if still Blocked (a
-        // faulting task is Exited and should not be woken even if its
-        // wake_tick is stale).
         if unsafe { (*t).state } != TaskState::Blocked {
-            // Clear the stale wake_tick regardless — a task that was
-            // woken by other means (e.g. killed) should not carry it
-            // forward.
-            unsafe { (*t).wake_tick = 0 };
             continue;
         }
-        // Wake: clear the wake condition, set Ready, enqueue.
-        unsafe {
-            (*t).wake_tick = 0;
-            (*t).state = TaskState::Ready;
+        if let BlockReason::Sleep(wt) = unsafe { (*t).block_reason } {
+            if wt <= now {
+                unsafe {
+                    (*t).block_reason = BlockReason::None;
+                    (*t).state = TaskState::Ready;
+                }
+                unsafe { scheduler() }.enqueue(tid);
+            }
         }
-        unsafe { scheduler() }.enqueue(tid);
     }
 }
 
@@ -1136,10 +1110,10 @@ pub unsafe fn wake_waiters(exiting_tid: usize) {
         // SAFETY: tid in bounds; single-core, no concurrent access.
         let t = unsafe { &raw mut TASK_TABLE[tid] };
         if unsafe { (*t).state } == TaskState::Blocked
-            && unsafe { (*t).waiting_on } == exiting_tid
+            && unsafe { (*t).block_reason } == BlockReason::Wait(exiting_tid)
         {
             unsafe {
-                (*t).waiting_on = 0;
+                (*t).block_reason = BlockReason::None;
                 (*t).state = TaskState::Ready;
             }
             unsafe { scheduler() }.enqueue(tid);

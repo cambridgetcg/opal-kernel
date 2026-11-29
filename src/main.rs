@@ -82,8 +82,8 @@ fn oops_enter() -> bool {
     OOPS.swap(true, Ordering::Relaxed)
 }
 
-/// Leave emergency-print mode (recovered faults only; panics never do).
-fn oops_exit() {
+/// Leave emergency-print mode (recovered faults and clean EL0 returns).
+pub(crate) fn oops_exit() {
     OOPS.store(false, Ordering::Relaxed)
 }
 
@@ -110,7 +110,7 @@ fn set_board_kind(kind: board::BoardKind) {
 /// The console type selected by the current board. Both implement
 /// `core::fmt::Write` and have `read_byte` / `write_byte`.
 #[derive(Clone, Copy)]
-enum Console {
+pub(crate) enum Console {
     Virt(board::virt::Console),
     Apple(board::apple::Console),
 }
@@ -125,14 +125,14 @@ impl core::fmt::Write for Console {
 }
 
 impl Console {
-    fn write_byte(self, b: u8) {
+    pub(crate) fn write_byte(self, b: u8) {
         match self {
             Console::Virt(c) => c.write_byte(b),
             Console::Apple(c) => c.write_byte(b),
         }
     }
 
-    fn read_byte(self) -> u8 {
+    pub(crate) fn read_byte(self) -> u8 {
         match self {
             Console::Virt(c) => c.read_byte(),
             Console::Apple(c) => c.read_byte(),
@@ -143,7 +143,7 @@ impl Console {
 /// Construct the board-selected console. After `set_board_kind` this
 /// returns the right driver; before that it returns the Virt console,
 /// which is the safe fallback on QEMU.
-fn console() -> Console {
+pub(crate) fn console() -> Console {
     match BOARD_KIND.load(Ordering::Relaxed) {
         1 => Console::Apple(board::apple::console()),
         _ => Console::Virt(board::virt::console()),
@@ -793,6 +793,9 @@ pub fn run_command(line: &[u8]) {
             println!(
                 "  el0fault        drop to EL0, run a program that faults — test fault recovery"
             );
+            println!(
+                "  sectest         EL0 syscall boundary & register hygiene self-test (AT S1E0R/W)"
+            );
             println!("  --- M6: scheduler and IPC ---");
             println!("  tasks           dump the task table (scheduler diagnostics)");
             println!(
@@ -859,12 +862,20 @@ pub fn run_command(line: &[u8]) {
         },
         "mapdev" => match parse_hex(arg) {
             Some(pa) => {
-                let va = arch::aarch64::mmu::phys_to_virt(pa as usize) as u64;
-                match arch::aarch64::mmu::ioremap_device(va as usize, pa as usize) {
-                    Ok(()) => println!(
-                        "mapdev: PA {pa:#x} mapped as Device page at VA {va:#x}; use 'walk {va:#x}' to inspect"
-                    ),
-                    Err(e) => println!("mapdev: failed to map PA {pa:#x} -> VA {va:#x}: {e:?}"),
+                if pa >= arch::aarch64::mmu::MAX_PA as u64 {
+                    println!(
+                        "mapdev: failed to map PA {pa:#x}: {:?} (must be < {:#x})",
+                        arch::aarch64::mmu::IoremapError::InvalidPa,
+                        arch::aarch64::mmu::MAX_PA
+                    );
+                } else {
+                    let va = arch::aarch64::mmu::phys_to_virt(pa as usize) as u64;
+                    match arch::aarch64::mmu::ioremap_device(va as usize, pa as usize) {
+                        Ok(()) => println!(
+                            "mapdev: PA {pa:#x} mapped as Device page at VA {va:#x}; use 'walk {va:#x}' to inspect"
+                        ),
+                        Err(e) => println!("mapdev: failed to map PA {pa:#x} -> VA {va:#x}: {e:?}"),
+                    }
                 }
             }
             None => println!("usage: mapdev <hex pa>        e.g.  mapdev 0x10000000"),
@@ -1090,6 +1101,12 @@ pub fn run_command(line: &[u8]) {
             // M1 taught it to report faults, M5 teaches it to survive
             // a user's. Like `el0`, this does not return to this loop.
             arch::aarch64::user::drop_to_el0_fault();
+        }
+        "sectest" => {
+            // EL0 syscall boundary & register hygiene self-test:
+            // verifies AT S1E0R/AT S1E0W, canonical 48-bit bounds,
+            // page-straddling rejection, and zeroed kernel regs x19..x30.
+            arch::aarch64::user::drop_to_el0_sectest();
         }
         "tasks" => {
             // M6: dump the task table and scheduler state. Until tasks
