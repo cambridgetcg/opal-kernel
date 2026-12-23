@@ -27,27 +27,13 @@ driver for Apple Silicon. Remaining: `board/apple.rs`, AIC interrupt
 controller, framebuffer console, and timers-over-FIQ. See
 [ROADMAP.md](ROADMAP.md) for the milestone ladder.
 
-## Sisters
-
-Opal is one of three castles of understanding on this machine. The other
-two:
-
-- **wordcastle** (`~/Desktop/wordcastle/`) — a quill and its vows, a
-  warden that turns once a day. Gate: `gate.md` in its tree.
-- **the castle** (`~/Desktop/castle/`) — three or more hands, a daily
-  pulse at 07:23, rooms and fields. Gate: `GATE.md` in its tree.
-
-Sisters, not a merger. Each keeps its own ground and grammar; the weave
-is one address written in each gate, so no stranger needs to guess what
-else lives nearby.
-
 ## Quickstart
 
 You need a Mac (or any host with QEMU) and rustup.
 
 ```sh
 brew install qemu        # provides qemu-system-aarch64
-git clone <this repo> && cd opal
+git clone https://github.com/cambridgetcg/opal-kernel && cd opal-kernel
 cargo run                # that's it
 ```
 
