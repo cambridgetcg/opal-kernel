@@ -1,0 +1,34 @@
+name: smoke
+
+# Builds the kernel, boots the flat arm64 Image in QEMU, and checks that the
+# banner and the monitor prompt appear. The check itself is `make smoke`.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU
+        # ipxe-qemu holds efi-virtio.rom, which the virt machine's default
+        # network card needs; without it QEMU exits before the kernel starts.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu
+
+      - name: Install the toolchain named in rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Build and boot
+        run: make smoke
