@@ -72,7 +72,7 @@ run-img: $(IMG)
 
 # Automated smoke test: build Image, boot in QEMU, grep for banner proof.
 # Runs non-interactively with stdin from /dev/null; kills QEMU after timeout.
-# This is the heartbeat's real check that the M7 Image path still works.
+# CI runs this on every push and pull request (.github/workflows/smoke.yml).
 SMOKE_TIMEOUT := 8
 SMOKE_MATCHES := "opal — milestone" "current EL" "mmu        : on" "monitor ready"
 smoke: $(IMG)
