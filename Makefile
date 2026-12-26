@@ -32,7 +32,7 @@ OBJCOPY  := $(shell find "$(TOOLCHAIN_DIR)/lib/rustlib" -name llvm-objcopy -type
 QEMU     := qemu-system-aarch64
 QEMUFLAGS := -machine virt -cpu max -smp 1 -m 512M -nographic
 
-.PHONY: all image build clean run run-img inspect smoke
+.PHONY: all image build clean run run-img inspect smoke FORCE
 
 # Default: build the flat Image.
 all: image
@@ -53,8 +53,12 @@ $(IMG): $(ELF)
 	@echo "built: $(IMG) ($$(wc -c < $(IMG)) bytes)"
 
 # Ensure the ELF is fresh before objcopy (cargo handles incrementalism).
-$(ELF):
+# FORCE makes make ask cargo every time; without it an existing ELF is taken
+# as up to date, and `make smoke` would boot the kernel from before your edit.
+$(ELF): FORCE
 	$(CARGO) build
+
+FORCE:
 
 # Boot the ELF in QEMU (the standard dev path).
 run:
@@ -68,7 +72,7 @@ run-img: $(IMG)
 
 # Automated smoke test: build Image, boot in QEMU, grep for banner proof.
 # Runs non-interactively with stdin from /dev/null; kills QEMU after timeout.
-# This is the heartbeat's real check that the M7 Image path still works.
+# CI runs this on every push and pull request (.github/workflows/smoke.yml).
 SMOKE_TIMEOUT := 8
 SMOKE_MATCHES := "opal — milestone" "current EL" "mmu        : on" "monitor ready"
 smoke: $(IMG)

@@ -12,7 +12,7 @@ runs-on: QEMU aarch64 virt board (-machine virt -cpu max -smp 1 -m 512M)
 ## state
 
 phase: see knows/needs sections below
-build: see heartbeat
+build: see .github/workflows/smoke.yml (builds and boots the Image in QEMU)
 health: active
 last-commit: 37ffd93 heartbeat: merge remote M7 bridge commits and sync state
 uncommitted: 0
@@ -53,6 +53,5 @@ docs: docs/01-boot-flow.md, docs/03-exceptions.md, docs/04-virtual-memory.md, do
 build: cargo build
 run: cargo run (launches QEMU with the kernel)
 interact: type commands at the > prompt (help lists them; Ctrl-A X quits QEMU)
-heartbeat: HEARTBEAT.md (auto-updated every 2-4h by heartbeat.sh)
-heartbeat-cron: opal-heartbeat (every 4h, self-determining, skill: opal-heartbeat)
+heartbeat: HEARTBEAT.md (last written 2026-07-17)
 source: src/main.rs (the monitor + banner), src/arch/aarch64/ (boot, mmu, vectors, timer, fdt), src/hal/ (pl011, gicv2, s5l_uart), src/board/ (virt, apple)
