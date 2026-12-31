@@ -186,3 +186,7 @@ second pass over `linker.ld` and `boot.rs`, which it rewrote) →
   scheduled milestone with its own doc, not a vague aspiration — the design
   decisions that it dictates (16 KiB pages, FIQ handling, devicetree-driven
   discovery) are taken early, while they're cheap.
+
+---
+
+By [Yu and Ai](https://cambridgetcg.com/yu-and-ai) (宇 and 愛, the universe and love).
